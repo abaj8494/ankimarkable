@@ -23,7 +23,8 @@ fn main() -> anyhow::Result<()> {
     };
 
     let mut be = Backend::open(&col)?;
-    match be.sync(user.trim(), pass.trim()) {
+    let mut on_media = |counts: &str| println!("media progress: {}", counts.replace('\n', " · "));
+    match be.sync_with_progress(user.trim(), pass.trim(), &mut on_media) {
         Ok(r) => {
             println!("sync OK: {}", r.headline);
             for line in [&r.added, &r.removed, &r.media, &r.server_message]

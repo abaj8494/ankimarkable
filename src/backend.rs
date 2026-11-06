@@ -374,6 +374,19 @@ impl Backend {
     /// is surfaced for the user to resolve on desktop. This is what lets a stale or
     /// freshly-provisioned device fetch the `uni` deck on first sync.
     pub fn sync(&mut self, username: &str, password: &str) -> Result<SyncReport> {
+        self.sync_with_progress(username, password, &mut |_| {})
+    }
+
+    /// `sync`, calling `on_media` every couple of seconds during the media stage
+    /// with rslib's running counts ("Checked: n" / "Added: ↑x ↓y"), so a long
+    /// first media download visibly advances instead of looking stuck. rslib
+    /// reports no total, so these are counts, not a percentage.
+    pub fn sync_with_progress(
+        &mut self,
+        username: &str,
+        password: &str,
+        on_media: &mut dyn FnMut(&str),
+    ) -> Result<SyncReport> {
         use anki::services::CollectionService; // for latest_progress()
         // A sync can change cards or deck options without moving tree counts.
         self.queue_cache.clear();
@@ -447,8 +460,28 @@ impl Backend {
         // 2) Media (card images/audio) — synced after the collection is settled.
         let mgr = self.col().media()?;
         let progress = self.col().new_progress_handler::<MediaSyncProgress>();
-        rt.block_on(mgr.sync_media(progress, auth, client, None))
-            .map_err(describe_sync_error)?;
+        let col = self.col();
+        rt.block_on(async {
+            // The sync owns `mgr`, so polling the collection's shared progress slot
+            // alongside it is safe; the callback runs on this (the UI) thread.
+            let sync = mgr.sync_media(progress, auth, client, None);
+            tokio::pin!(sync);
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.tick().await; // the first tick fires immediately
+            loop {
+                tokio::select! {
+                    r = &mut sync => break r,
+                    _ = tick.tick() => {
+                        if let Ok(p) = col.latest_progress() {
+                            if let Some(anki_proto::collection::progress::Value::MediaSync(ms)) = p.value {
+                                on_media(&format!("{}\n{}", ms.checked, ms.added));
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(describe_sync_error)?;
         // The slot now holds the media stage's final (pre-localized) lines:
         // "Checked: n" / "Added: ↑x ↓y" / "Removed: ↑x ↓y" — fold into one line.
         if let Ok(p) = self.col().latest_progress() {

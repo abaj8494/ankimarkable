@@ -33,7 +33,7 @@ png = "0.17"
 # Sync transport: anki's async sync client takes a reqwest::Client; we drive it on
 # a small tokio runtime. rustls features come via anki's `rustls` feature (unified).
 reqwest = { version = "0.12", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 anyhow = "1"
 libc = "0.2"
 

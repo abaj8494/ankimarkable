@@ -550,7 +550,7 @@ fn run(mut qtfb: Qtfb) -> Result<()> {
                         "Syncing…",
                         "Contacting AnkiWeb — this can take a moment.",
                     );
-                    let report = do_sync(&mut backend);
+                    let report = do_sync(&mut backend, &mut qtfb, &renderer);
                     let body = sync_report_body(&report);
                     eprintln!(
                         "ankimarkable: sync from home: {} | {}",
@@ -657,7 +657,7 @@ fn run(mut qtfb: Qtfb) -> Result<()> {
                         "Syncing…",
                         "Contacting AnkiWeb — this can take a moment.",
                     );
-                    let report = do_sync(&mut backend);
+                    let report = do_sync(&mut backend, &mut qtfb, &renderer);
                     let body = sync_report_body(&report);
                     eprintln!(
                         "ankimarkable: sync from review: {} | {}",
@@ -884,7 +884,7 @@ fn home_stats(base: Stats, session_reviews: u32) -> Stats {
 /// Read AnkiWeb credentials from `DATA_DIR/ankiweb.txt` (line 1 = email/user,
 /// line 2 = password) and run a sync. Error/credential problems come back as a
 /// report whose headline is the message (details all None).
-fn do_sync(backend: &mut Backend) -> SyncReport {
+fn do_sync(backend: &mut Backend, qtfb: &mut Qtfb, renderer: &Renderer) -> SyncReport {
     let creds_path = format!("{DATA_DIR}/ankiweb.txt");
     let raw = match std::fs::read_to_string(&creds_path) {
         Ok(s) => s,
@@ -902,7 +902,17 @@ fn do_sync(backend: &mut Backend) -> SyncReport {
             ..Default::default()
         };
     };
-    match backend.sync(user.trim(), pass.trim()) {
+    // Media download can run for minutes on a first sync; show rslib's running
+    // counts so the Syncing screen visibly advances.
+    let mut last = String::new();
+    let mut on_media = |counts: &str| {
+        if counts != last {
+            let body = format!("Syncing media…\n{counts}");
+            ui::update_message(qtfb, renderer, "Syncing…", &body);
+            last = counts.to_string();
+        }
+    };
+    match backend.sync_with_progress(user.trim(), pass.trim(), &mut on_media) {
         Ok(r) => r,
         Err(e) => SyncReport {
             headline: format!("sync failed: {e}"),

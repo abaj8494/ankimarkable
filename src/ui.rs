@@ -678,6 +678,16 @@ pub fn draw_message(qtfb: &mut Qtfb, renderer: &Renderer, title: &str, body: &st
     let _ = qtfb.update_full();
 }
 
+/// Redraw a message screen already on display (same title, new body) with a
+/// partial refresh of its centre band only, so frequent progress updates don't
+/// flash the whole panel.
+pub fn update_message(qtfb: &mut Qtfb, renderer: &Renderer, title: &str, body: &str) {
+    let fb = compose_message(renderer, title, body);
+    qtfb.blit_rgba(&fb, WIDTH, HEIGHT, 0, 0);
+    let _ = qtfb.set_refresh_mode(REFRESH_MODE_CONTENT);
+    let _ = qtfb.update_partial(0, (HEIGHT / 4) as i32, WIDTH as i32, (HEIGHT / 2) as i32);
+}
+
 /// Alpha-composite an RGBA `src` (`sw`×`sh`) into RGBA `dst` (WIDTH-wide) at
 /// (`x`,`y`) over the existing (white) destination. blitz emits transparent /
 /// partially-transparent pixels for unstyled backgrounds and anti-aliased glyph

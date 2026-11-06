@@ -490,6 +490,14 @@ fn nodes_to_html(nodes: &[RenderedNode]) -> String {
     s
 }
 
+/// Move: side padding in `vw` stays ~86 physical px at every zoom step (vw
+/// shrinks with the zoomed viewport); fixed CSS px would eat 37% of the width
+/// at 3.0x. The rMPP keeps its 88px.
+#[cfg(feature = "move")]
+const MOVE_PAD: &str = ".am-pad{padding-left:min(88px,6vw)!important;padding-right:min(88px,6vw)!important;}";
+#[cfg(not(feature = "move"))]
+const MOVE_PAD: &str = "";
+
 /// Wrap a card side in the same shell Anki's webview uses: the notetype CSS in a
 /// `<style>` block, body class `card`, content in `#qa`.
 ///
@@ -524,6 +532,7 @@ fn wrap_card(css: &str, body: &str) -> String {
          .prettify-flashcard{{max-width:none!important;}}\
          .am-pad{{max-width:1520px!important;}}\
          #note-content,#example-content{{display:block!important;}}\
+         {MOVE_PAD}\
          #note-button,#example-button{{display:none!important;}}\
          /* Math images are TEXT, not pictures: a notetype's `img{{…}}` rules \
             (anki-prettify: display:block; margin:1em auto; max-width:50%) would \

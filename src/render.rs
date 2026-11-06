@@ -149,8 +149,12 @@ impl Renderer {
 }
 
 /// Stepped zoom levels — e-ink can't animate a continuous pinch, so a completed
-/// pinch snaps one step in/out and re-renders crisp.
+/// pinch snaps one step in/out and re-renders crisp. The Move's smaller panel
+/// gets two further steps.
+#[cfg(not(feature = "move"))]
 pub const ZOOM_STEPS: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+#[cfg(feature = "move")]
+pub const ZOOM_STEPS: [f32; 6] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
 
 /// A live, scrollable, zoomable render of one card side.
 ///

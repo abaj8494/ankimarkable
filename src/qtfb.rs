@@ -9,9 +9,10 @@
 //! from fastterm is dropped here. Card pixels are composited via `blit_rgba`.
 //!
 //! The Move build (`--features move`) asks for its native 954×1696 buffer but
-//! hands the app a 1620×2880 logical frame of the same aspect, so every layout
-//! constant is shared: `shm` is that logical buffer, each update downscales the
-//! dirty region into the panel, and touch input is scaled back up.
+//! hands the app a 1431×2544 logical frame (exactly 1.5× the panel), so every
+//! layout constant is shared and draws ~13% larger relative to the screen than
+//! it would at the rMPP's 1620 px width: `shm` is that logical buffer, each update
+//! area-filters the dirty region into the panel, and touch input is scaled back up.
 
 use std::cell::Cell;
 use std::ffi::CString;
@@ -67,12 +68,15 @@ pub const PANEL_W: usize = 954;
 #[cfg(feature = "move")]
 pub const PANEL_H: usize = 1696;
 
-/// The frame the app draws into (`shm`). 954/1620 = 1696/2880 exactly.
+/// The frame the app draws into (`shm`). On the Move it is 1.5× the panel.
+#[cfg(not(feature = "move"))]
 pub const LOGICAL_W: usize = 1620;
 #[cfg(not(feature = "move"))]
 pub const LOGICAL_H: usize = 2160;
 #[cfg(feature = "move")]
-pub const LOGICAL_H: usize = 2880;
+pub const LOGICAL_W: usize = PANEL_W * 3 / 2;
+#[cfg(feature = "move")]
+pub const LOGICAL_H: usize = PANEL_H * 3 / 2;
 
 const SOCKET_PATH: &str = "/tmp/qtfb.sock";
 
@@ -370,8 +374,8 @@ impl Qtfb {
         (x, y, w, h)
     }
 
-    /// Move: box-filter the logical region down into the panel buffer. Each
-    /// panel pixel averages the 1-2 × 1-2 logical pixels it covers.
+    /// Move: area-filter the logical region down into the panel buffer. Each
+    /// panel pixel averages the logical pixels it covers, weighted by overlap.
     #[cfg(feature = "move")]
     fn present(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
         let (lw, lh, pw, ph) = (LOGICAL_W, LOGICAL_H, PANEL_W, PANEL_H);
@@ -383,29 +387,41 @@ impl Qtfb {
         let py0 = y0 * ph / lh;
         let px1 = ((x1 * pw + lw - 1) / lw).min(pw);
         let py1 = ((y1 * ph + lh - 1) / lh).min(ph);
-        let span = |o: usize, l: usize, p: usize| {
-            let a = o * l / p;
-            (a, ((o + 1) * l / p).max(a + 1).min(l))
+        // Panel pixel `o` covers [o*l, (o+1)*l) in units of 1/p logical px; logical
+        // pixel `s` covers [s*p, (s+1)*p). Weights per pixel sum to `l`.
+        let taps = |o: usize, l: usize, p: usize| {
+            let (a, b) = (o * l, (o + 1) * l);
+            let mut t = [(0usize, 0u32); 3];
+            let mut n = 0;
+            for s in a / p..((b + p - 1) / p).min(l) {
+                let wgt = b.min((s + 1) * p) - a.max(s * p);
+                if wgt > 0 && n < t.len() {
+                    t[n] = (s, wgt as u32);
+                    n += 1;
+                }
+            }
+            (t, n)
         };
         let panel = unsafe { std::slice::from_raw_parts_mut(self.panel, self.panel_len) };
+        let norm = (lw * lh) as u32;
         for py in py0..py1 {
-            let (sy0, sy1) = span(py, lh, ph);
+            let (ty, ny) = taps(py, lh, ph);
             for px in px0..px1 {
-                let (sx0, sx1) = span(px, lw, pw);
+                let (tx, nx) = taps(px, lw, pw);
                 let mut acc = [0u32; 3];
-                for sy in sy0..sy1 {
-                    for sx in sx0..sx1 {
+                for &(sy, wy) in &ty[..ny] {
+                    for &(sx, wx) in &tx[..nx] {
                         let i = (sy * lw + sx) * 3;
-                        acc[0] += self.shm[i] as u32;
-                        acc[1] += self.shm[i + 1] as u32;
-                        acc[2] += self.shm[i + 2] as u32;
+                        let k = wy * wx;
+                        acc[0] += self.shm[i] as u32 * k;
+                        acc[1] += self.shm[i + 1] as u32 * k;
+                        acc[2] += self.shm[i + 2] as u32 * k;
                     }
                 }
-                let n = ((sy1 - sy0) * (sx1 - sx0)) as u32;
                 let d = (py * pw + px) * 3;
-                panel[d] = (acc[0] / n) as u8;
-                panel[d + 1] = (acc[1] / n) as u8;
-                panel[d + 2] = (acc[2] / n) as u8;
+                panel[d] = ((acc[0] + norm / 2) / norm) as u8;
+                panel[d + 1] = ((acc[1] + norm / 2) / norm) as u8;
+                panel[d + 2] = ((acc[2] + norm / 2) / norm) as u8;
             }
         }
         (px0 as i32, py0 as i32, px1.saturating_sub(px0) as i32, py1.saturating_sub(py0) as i32)

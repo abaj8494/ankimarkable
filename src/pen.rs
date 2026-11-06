@@ -9,7 +9,7 @@
 //! OTA/reboot — see memory `keyd event-index NOT stable`), open it `O_NONBLOCK`
 //! so it can be `poll()`-multiplexed with the QTFB socket, read the ABS ranges at
 //! runtime via `EVIOCGABS`, and map digitizer coords → the logical portrait
-//! frame (1620×2160, or 1620×2880 on the Move). Pressure drives stroke width; we ink only while the pen is in contact.
+//! frame (1620×2160, or 1431×2544 on the Move). Pressure drives stroke width; we ink only while the pen is in contact.
 
 use std::io;
 use std::os::unix::io::RawFd;

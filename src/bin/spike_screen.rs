@@ -147,10 +147,12 @@ fn main() -> anyhow::Result<()> {
                 save_png(&format!("/home/root/scroll_{i}.png"), &w, ui::WIDTH, ui::CARD_H)?;
                 println!("scroll_{i} at phys {:.0}", v.scroll_phys());
             }
-            v.set_zoom_step(1);
-            let w = v.paint_window();
-            save_png("/home/root/scroll_zoom.png", &w, ui::WIDTH, ui::CARD_H)?;
-            println!("zoomed → zoom={} content_h={:.0}", v.zoom(), v.content_h());
+            v.scroll_by(-v.scroll_phys());
+            while v.set_zoom_step(1) {
+                let w = v.paint_window();
+                save_png(&format!("/home/root/scroll_zoom{}.png", v.zoom_idx()), &w, ui::WIDTH, ui::CARD_H)?;
+                println!("zoomed → zoom={} content_h={:.0}", v.zoom(), v.content_h());
+            }
         }
     }
 

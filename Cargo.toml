@@ -61,6 +61,11 @@ usvg = "0.47"
 tiny-skia = "0.12"
 regex = "1"
 
+[features]
+# --features move builds for the 7.3" reMarkable Paper Pro Move (porsche): the app
+# draws a 1620x2880 logical frame that qtfb downscales into the 954x1696 panel.
+move = []
+
 [profile.release]
 opt-level = 3
 lto = true

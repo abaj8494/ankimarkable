@@ -10,8 +10,8 @@ use crate::backend::{CardKind, Counts, DeckInfo, Grade, ReviewCard, Stats};
 use crate::qtfb::{Qtfb, REFRESH_MODE_CONTENT};
 use crate::render::Renderer;
 
-pub const WIDTH: usize = 1620;
-pub const HEIGHT: usize = 2160;
+pub const WIDTH: usize = crate::qtfb::LOGICAL_W;
+pub const HEIGHT: usize = crate::qtfb::LOGICAL_H;
 pub const TOP_H: usize = 110;
 pub const BOTTOM_H: usize = 240;
 pub const CARD_Y: usize = TOP_H;

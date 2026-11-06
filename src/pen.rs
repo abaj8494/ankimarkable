@@ -8,8 +8,8 @@
 //! We resolve the device by `EVIOCGNAME` (the event index is NOT stable across
 //! OTA/reboot — see memory `keyd event-index NOT stable`), open it `O_NONBLOCK`
 //! so it can be `poll()`-multiplexed with the QTFB socket, read the ABS ranges at
-//! runtime via `EVIOCGABS`, and map digitizer coords → the 1620×2160 portrait
-//! panel. Pressure drives stroke width; we ink only while the pen is in contact.
+//! runtime via `EVIOCGABS`, and map digitizer coords → the logical portrait
+//! frame (1620×2160, or 1620×2880 on the Move). Pressure drives stroke width; we ink only while the pen is in contact.
 
 use std::io;
 use std::os::unix::io::RawFd;
@@ -30,9 +30,9 @@ const BTN_TOOL_RUBBER: u16 = 0x141; // 321 — pen flipped: eraser end in proxim
 // process it (mirrors fastScratch). `_IOW('E', 0x90, int)`.
 const EVIOCGRAB: libc::Ioctl = 0x4004_4590u64 as libc::Ioctl;
 
-// Panel geometry (native portrait). Matches ui::WIDTH / ui::HEIGHT.
-const PANEL_W: i32 = 1620;
-const PANEL_H: i32 = 2160;
+// Logical panel geometry (portrait), the frame the UI draws.
+const PANEL_W: i32 = crate::qtfb::LOGICAL_W as i32;
+const PANEL_H: i32 = crate::qtfb::LOGICAL_H as i32;
 
 // Measured fallbacks (EVIOCGABS on this panel's marker); overridden at runtime.
 const FALLBACK_XMAX: i32 = 11180;

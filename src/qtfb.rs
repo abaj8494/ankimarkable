@@ -7,6 +7,11 @@
 //!
 //! Anki uses the native portrait panel (1620×2160), so the rotation machinery
 //! from fastterm is dropped here. Card pixels are composited via `blit_rgba`.
+//!
+//! The Move build (`--features move`) asks for its native 954×1696 buffer but
+//! hands the app a 1620×2880 logical frame of the same aspect, so every layout
+//! constant is shared: `shm` is that logical buffer, each update downscales the
+//! dirty region into the panel, and touch input is scaled back up.
 
 use std::cell::Cell;
 use std::ffi::CString;
@@ -19,6 +24,8 @@ use std::ptr;
 // ── message types (common.h) ────────────────────────────────────────────────
 pub const MESSAGE_INITIALIZE: u8 = 0;
 pub const MESSAGE_UPDATE: u8 = 1;
+#[cfg(feature = "move")]
+pub const MESSAGE_CUSTOM_INITIALIZE: u8 = 2;
 pub const MESSAGE_TERMINATE: u8 = 3;
 pub const MESSAGE_USERINPUT: u8 = 4;
 pub const MESSAGE_SET_REFRESH_MODE: u8 = 5;
@@ -50,8 +57,22 @@ pub struct InputEvent {
     pub d: i32,
 }
 
-pub const RMPP_WIDTH: usize = 1620;
-pub const RMPP_HEIGHT: usize = 2160;
+/// The panel buffer qtfb allocates.
+#[cfg(not(feature = "move"))]
+pub const PANEL_W: usize = 1620;
+#[cfg(not(feature = "move"))]
+pub const PANEL_H: usize = 2160;
+#[cfg(feature = "move")]
+pub const PANEL_W: usize = 954;
+#[cfg(feature = "move")]
+pub const PANEL_H: usize = 1696;
+
+/// The frame the app draws into (`shm`). 954/1620 = 1696/2880 exactly.
+pub const LOGICAL_W: usize = 1620;
+#[cfg(not(feature = "move"))]
+pub const LOGICAL_H: usize = 2160;
+#[cfg(feature = "move")]
+pub const LOGICAL_H: usize = 2880;
 
 const SOCKET_PATH: &str = "/tmp/qtfb.sock";
 
@@ -60,6 +81,16 @@ const SOCKET_PATH: &str = "/tmp/qtfb.sock";
 struct InitMessageContents {
     framebuffer_key: u32,
     framebuffer_type: u8,
+}
+
+#[cfg(feature = "move")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CustomInitMessageContents {
+    framebuffer_key: u32,
+    framebuffer_type: u8,
+    width: u16,
+    height: u16,
 }
 
 #[repr(C)]
@@ -75,6 +106,8 @@ struct UpdateRegionMessageContents {
 #[repr(C)]
 union ClientMessageContents {
     init: InitMessageContents,
+    #[cfg(feature = "move")]
+    custom_init: CustomInitMessageContents,
     update: UpdateRegionMessageContents,
     refresh_mode: i32,
 }
@@ -118,6 +151,11 @@ pub struct Qtfb {
     fd: i32,
     shm_ptr: *mut libc::c_void,
     pub shm: &'static mut [u8],
+    // Move: the mmapped panel buffer; `shm` is then a heap logical frame.
+    #[cfg(feature = "move")]
+    panel: *mut u8,
+    #[cfg(feature = "move")]
+    panel_len: usize,
     pub width: usize,
     pub height: usize,
     // Last refresh mode sent. The rm-appload server does an expensive wait on every
@@ -165,12 +203,27 @@ impl Qtfb {
             return Err(e);
         }
 
+        #[cfg(not(feature = "move"))]
         let init = ClientMessage {
             msg_type: MESSAGE_INITIALIZE,
             contents: ClientMessageContents {
                 init: InitMessageContents {
                     framebuffer_key: key,
                     framebuffer_type: FBFMT_RMPP_RGB888,
+                },
+            },
+        };
+        // The plain initialize hands back an rMPP-sized buffer on the Move
+        // (full-screen fuzz); ask for the native size explicitly.
+        #[cfg(feature = "move")]
+        let init = ClientMessage {
+            msg_type: MESSAGE_CUSTOM_INITIALIZE,
+            contents: ClientMessageContents {
+                custom_init: CustomInitMessageContents {
+                    framebuffer_key: key,
+                    framebuffer_type: FBFMT_RMPP_RGB888,
+                    width: PANEL_W as u16,
+                    height: PANEL_H as u16,
                 },
             },
         };
@@ -230,14 +283,34 @@ impl Qtfb {
             unsafe { libc::close(fd) };
             return Err(e);
         }
+        // A server that ignored the requested size would otherwise crash the
+        // first present() on a slice index.
+        if shm_size < PANEL_W * PANEL_H * 3 {
+            unsafe {
+                libc::munmap(shm_ptr, shm_size);
+                libc::close(fd);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("qtfb buffer {shm_size} B, expected {PANEL_W}x{PANEL_H} RGB888"),
+            ));
+        }
+        #[cfg(not(feature = "move"))]
         let shm = unsafe { std::slice::from_raw_parts_mut(shm_ptr as *mut u8, shm_size) };
+        #[cfg(feature = "move")]
+        let shm: &'static mut [u8] =
+            Box::leak(vec![255u8; LOGICAL_W * LOGICAL_H * 3].into_boxed_slice());
 
         Ok(Self {
             fd,
             shm_ptr,
             shm,
-            width: RMPP_WIDTH,
-            height: RMPP_HEIGHT,
+            #[cfg(feature = "move")]
+            panel: shm_ptr as *mut u8,
+            #[cfg(feature = "move")]
+            panel_len: shm_size,
+            width: LOGICAL_W,
+            height: LOGICAL_H,
             current_mode: Cell::new(-1),
         })
     }
@@ -288,6 +361,62 @@ impl Qtfb {
         for b in self.shm.iter_mut() {
             *b = gray;
         }
+    }
+
+    /// Copy the logical region (`x`,`y`,`w`,`h`) into the panel and return the
+    /// panel region to refresh. Identity on the rMPP, where `shm` is the panel.
+    #[cfg(not(feature = "move"))]
+    fn present(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        (x, y, w, h)
+    }
+
+    /// Move: box-filter the logical region down into the panel buffer. Each
+    /// panel pixel averages the 1-2 × 1-2 logical pixels it covers.
+    #[cfg(feature = "move")]
+    fn present(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let (lw, lh, pw, ph) = (LOGICAL_W, LOGICAL_H, PANEL_W, PANEL_H);
+        let x0 = (x.max(0) as usize).min(lw);
+        let y0 = (y.max(0) as usize).min(lh);
+        let x1 = ((x + w).max(0) as usize).min(lw);
+        let y1 = ((y + h).max(0) as usize).min(lh);
+        let px0 = x0 * pw / lw;
+        let py0 = y0 * ph / lh;
+        let px1 = ((x1 * pw + lw - 1) / lw).min(pw);
+        let py1 = ((y1 * ph + lh - 1) / lh).min(ph);
+        let span = |o: usize, l: usize, p: usize| {
+            let a = o * l / p;
+            (a, ((o + 1) * l / p).max(a + 1).min(l))
+        };
+        let panel = unsafe { std::slice::from_raw_parts_mut(self.panel, self.panel_len) };
+        for py in py0..py1 {
+            let (sy0, sy1) = span(py, lh, ph);
+            for px in px0..px1 {
+                let (sx0, sx1) = span(px, lw, pw);
+                let mut acc = [0u32; 3];
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let i = (sy * lw + sx) * 3;
+                        acc[0] += self.shm[i] as u32;
+                        acc[1] += self.shm[i + 1] as u32;
+                        acc[2] += self.shm[i + 2] as u32;
+                    }
+                }
+                let n = ((sy1 - sy0) * (sx1 - sx0)) as u32;
+                let d = (py * pw + px) * 3;
+                panel[d] = (acc[0] / n) as u8;
+                panel[d + 1] = (acc[1] / n) as u8;
+                panel[d + 2] = (acc[2] / n) as u8;
+            }
+        }
+        (px0 as i32, py0 as i32, px1.saturating_sub(px0) as i32, py1.saturating_sub(py0) as i32)
+    }
+
+    /// Panel touch coordinates → logical.
+    fn to_logical(x: i32, y: i32) -> (i32, i32) {
+        (
+            (x as i64 * LOGICAL_W as i64 / PANEL_W as i64) as i32,
+            (y as i64 * LOGICAL_H as i64 / PANEL_H as i64) as i32,
+        )
     }
 
     fn send(&self, msg: &ClientMessage) -> io::Result<()> {
@@ -347,6 +476,7 @@ impl Qtfb {
     /// naturally rate-limits ink refreshes to what the panel can absorb. Blocking
     /// sends here were the cause of the mid-writing "hang".
     pub fn try_update_partial(&self, x: i32, y: i32, w: i32, h: i32) -> io::Result<()> {
+        let (x, y, w, h) = self.present(x, y, w, h);
         self.send_flags(
             &ClientMessage {
                 msg_type: MESSAGE_UPDATE,
@@ -365,6 +495,7 @@ impl Qtfb {
     }
 
     pub fn update_full(&self) -> io::Result<()> {
+        self.present(0, 0, LOGICAL_W as i32, LOGICAL_H as i32);
         self.send(&ClientMessage {
             msg_type: MESSAGE_UPDATE,
             contents: ClientMessageContents {
@@ -380,6 +511,7 @@ impl Qtfb {
     }
 
     pub fn update_partial(&self, x: i32, y: i32, w: i32, h: i32) -> io::Result<()> {
+        let (x, y, w, h) = self.present(x, y, w, h);
         self.send(&ClientMessage {
             msg_type: MESSAGE_UPDATE,
             contents: ClientMessageContents {
@@ -440,11 +572,12 @@ impl Qtfb {
             return Ok(None);
         }
         let ui = unsafe { msg.contents.user_input };
+        let (x, y) = Self::to_logical(ui.x, ui.y);
         Ok(Some(InputEvent {
             input_type: ui.input_type,
             dev_id: ui.dev_id,
-            x: ui.x,
-            y: ui.y,
+            x,
+            y,
             d: ui.d,
         }))
     }
@@ -479,11 +612,12 @@ impl Qtfb {
             return Ok(None);
         }
         let ui = unsafe { msg.contents.user_input };
+        let (x, y) = Self::to_logical(ui.x, ui.y);
         Ok(Some(InputEvent {
             input_type: ui.input_type,
             dev_id: ui.dev_id,
-            x: ui.x,
-            y: ui.y,
+            x,
+            y,
             d: ui.d,
         }))
     }
@@ -495,8 +629,12 @@ impl Drop for Qtfb {
             msg_type: MESSAGE_TERMINATE,
             contents: ClientMessageContents { refresh_mode: 0 },
         });
+        #[cfg(not(feature = "move"))]
+        let mapped = self.shm.len();
+        #[cfg(feature = "move")]
+        let mapped = self.panel_len;
         unsafe {
-            libc::munmap(self.shm_ptr, self.shm.len());
+            libc::munmap(self.shm_ptr, mapped);
             libc::close(self.fd);
         }
     }

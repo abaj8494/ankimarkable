@@ -527,6 +527,7 @@ fn wrap_card(css: &str, body: &str) -> String {
          /* am-overrides — win over the notetype CSS */\
          :root{{--font-size-regular:30px!important;--font-size-small:24px!important;\
          --card-max-width:60em!important;--img-width:66%!important;}}\
+         /* 36px: mathrender::CARD_TEXT_PX sizes inline math against it */\
          body.card{{font-size:36px!important;line-height:2.0!important;}}\
          .am-pad,#qa{{line-height:2.0!important;}}\
          .prettify-flashcard{{max-width:none!important;}}\

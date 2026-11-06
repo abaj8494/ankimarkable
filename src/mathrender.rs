@@ -31,6 +31,10 @@ const RENDER_PT: f32 = 80.0;
 // touch larger than the surrounding text so math reads clearly; taller display
 // math scales up in proportion (a fraction is ~2 lines, a `\sum` taller still).
 const DISPLAY_SCALE: f32 = 0.50;
+// The card text size DISPLAY_SCALE is tuned against (`wrap_card`'s `body.card`
+// font-size). Inline math is sized in em relative to it, so it follows a deck's
+// own smaller or larger text instead of staying at the 36px-text size.
+const CARD_TEXT_PX: f32 = 36.0;
 // SVG raster scale for the pre-rendered Anki `[latex]` path.
 const RASTER_SCALE: f32 = 3.5;
 
@@ -268,9 +272,13 @@ fn img_tag(r: &Rendered, inline: bool) -> String {
     let w = r.w * DISPLAY_SCALE;
     let h = r.h * DISPLAY_SCALE;
     if inline {
+        // em, not px: at the 36px card font this is the same size as before, and in
+        // a deck's smaller text (a callout box at 15px) it shrinks with the line
+        // instead of overflowing it and overlapping the lines around it.
+        let (we, he) = (w / CARD_TEXT_PX, h / CARD_TEXT_PX);
         // Small horizontal margin so the formula doesn't butt against adjacent words.
         format!(
-            "<img class=\"am-math\" style=\"width:{w:.1}px;height:{h:.1}px;margin:0 0.12em;\" src=\"{uri}\">",
+            "<img class=\"am-math\" style=\"width:{we:.4}em;height:{he:.4}em;margin:0 0.12em;\" src=\"{uri}\">",
             uri = r.uri
         )
     } else {

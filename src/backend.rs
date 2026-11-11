@@ -378,7 +378,8 @@ impl Backend {
     }
 
     /// `sync`, calling `on_status` with the text the Syncing screen should show:
-    /// "Retrying…" before the one retry of a timed-out login/collection stage, and
+    /// "Retrying…" before the one retry of a login/collection stage or full download
+    /// that failed with a transient network error, and
     /// every couple of seconds during the media stage "Syncing media…" plus rslib's
     /// running counts ("Checked: n" / "Added: ↑x ↓y"), so a long first media
     /// download visibly advances instead of looking stuck. rslib reports no total,
@@ -400,8 +401,10 @@ impl Backend {
         // shell/appload env would silently reroute AnkiWeb traffic and fail.
         let client = reqwest::Client::builder().http1_only().no_proxy().build()?;
         // 1) Login + collection sync. A cold DNS lookup of sync.ankiweb.net on a
-        // dozing tablet can outlast the request timeout; the second try is fast.
-        let (auth, out) = retry_once_on_timeout(
+        // dozing tablet can outlast the request timeout, and its Wi-Fi can drop a
+        // response mid-stream; the second try is usually fine. rslib rolls back and
+        // aborts a failed normal sync, so a retry is the same as a re-tap.
+        let (auth, out) = retry_once_on_network_error(
             || {
                 rt.block_on(async {
                     let auth = sync_login(username, password, None, client.clone()).await?;
@@ -447,10 +450,26 @@ impl Backend {
                     // and replaces the file wholesale). Always re-open afterwards —
                     // even on failure the handle is closed, so we must restore
                     // `self.col` before propagating any error (else later `col()`
-                    // calls panic).
-                    let col = self.col.take().expect("collection is open");
-                    let res = rt.block_on(col.full_download(dl_auth, client.clone()));
-                    self.reopen()?;
+                    // calls panic). rslib holds the download in memory and only
+                    // renames a checked temp file over the collection, so a dropped
+                    // download leaves the old file intact and a retry starts clean.
+                    let mut reopen_err = None;
+                    let res = retry_once_on_network_error(
+                        || {
+                            let Some(col) = self.col.take() else {
+                                return Err(anki::error::AnkiError::CollectionNotOpen);
+                            };
+                            let res = rt.block_on(col.full_download(dl_auth.clone(), client.clone()));
+                            if let Err(e) = self.reopen() {
+                                reopen_err = Some(e);
+                            }
+                            res
+                        },
+                        || on_status("Retrying…"),
+                    );
+                    if let Some(e) = reopen_err {
+                        return Err(e);
+                    }
                     res.map_err(describe_sync_error)?;
                     // The normal-sync counts captured above are moot — the whole
                     // collection was replaced, not incrementally merged.
@@ -516,19 +535,34 @@ fn describe_sync_error(e: anki::error::AnkiError) -> anyhow::Error {
     }
 }
 
-/// Run `attempt`; if it fails with a network timeout, call `on_retry` and run it
-/// exactly once more. Any other error, or a second timeout, is returned as is.
-fn retry_once_on_timeout<T>(
+/// Run `attempt`; if it fails with a transient network error, call `on_retry`
+/// and run it exactly once more. Any other error, or a second failure, is
+/// returned as is.
+fn retry_once_on_network_error<T>(
     mut attempt: impl FnMut() -> std::result::Result<T, anki::error::AnkiError>,
     on_retry: impl FnOnce(),
 ) -> std::result::Result<T, anki::error::AnkiError> {
-    use anki::error::{AnkiError as E, NetworkErrorKind};
     match attempt() {
-        Err(E::NetworkError { source }) if source.kind == NetworkErrorKind::Timeout => {
+        Err(e) if is_transient_network_error(&e) => {
             on_retry();
             attempt()
         }
         r => r,
+    }
+}
+
+/// Timeouts, DNS/unreachable and dropped connections (rslib's `NetworkError`
+/// apart from proxy auth), plus a response stream cut mid-read, which rslib
+/// only reports as a code-303 `HttpError` folded into `SyncError::Other`.
+/// Auth, conflict, server and sanity errors are not transient.
+fn is_transient_network_error(e: &anki::error::AnkiError) -> bool {
+    use anki::error::{AnkiError as E, NetworkErrorKind, SyncErrorKind};
+    match e {
+        E::NetworkError { source } => source.kind != NetworkErrorKind::ProxyAuth,
+        E::SyncError { source } => {
+            source.kind == SyncErrorKind::Other && source.info.starts_with("HttpError { code: 303")
+        }
+        _ => false,
     }
 }
 
@@ -682,27 +716,48 @@ fn queue_counts(col: &mut Collection, did: DeckId, tree: [u32; 3]) -> Result<[u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anki::error::{AnkiError, NetworkError, NetworkErrorKind};
+    use anki::error::{AnkiError, NetworkError, NetworkErrorKind, SyncError, SyncErrorKind};
 
     fn net(kind: NetworkErrorKind) -> AnkiError {
         AnkiError::NetworkError { source: NetworkError { info: String::new(), kind } }
     }
 
-    #[test]
-    fn timeout_retries_once() {
-        let (mut calls, mut retried) = (0, false);
-        let r = retry_once_on_timeout(
-            || {
-                calls += 1;
-                if calls == 1 { Err(net(NetworkErrorKind::Timeout)) } else { Ok(7) }
-            },
-            || retried = true,
-        );
-        assert_eq!((r.unwrap(), calls, retried), (7, 2, true));
+    fn sync(info: &str, kind: SyncErrorKind) -> AnkiError {
+        AnkiError::SyncError { source: SyncError { info: info.to_string(), kind } }
+    }
 
-        // A second timeout is returned, not retried again.
+    /// A response stream cut mid-read, as rslib's io monitor reports it, put
+    /// through rslib's own conversion so a format change fails this test.
+    fn dropped_stream() -> AnkiError {
+        AnkiError::from(anki::sync::error::HttpError {
+            code: reqwest::StatusCode::SEE_OTHER,
+            context: "reading stream".into(),
+            source: Some(Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "stream failure"))),
+        })
+    }
+
+    #[test]
+    fn transient_errors_retry_once() {
+        for err in [
+            || net(NetworkErrorKind::Timeout),
+            || net(NetworkErrorKind::Offline),
+            || net(NetworkErrorKind::Other),
+            dropped_stream,
+        ] {
+            let (mut calls, mut retried) = (0, false);
+            let r = retry_once_on_network_error(
+                || {
+                    calls += 1;
+                    if calls == 1 { Err(err()) } else { Ok(7) }
+                },
+                || retried = true,
+            );
+            assert_eq!((r.unwrap(), calls, retried), (7, 2, true));
+        }
+
+        // A second failure is returned, not retried again.
         let mut calls = 0;
-        let r: std::result::Result<(), _> = retry_once_on_timeout(
+        let r: std::result::Result<(), _> = retry_once_on_network_error(
             || {
                 calls += 1;
                 Err(net(NetworkErrorKind::Timeout))
@@ -715,10 +770,16 @@ mod tests {
 
     #[test]
     fn other_errors_and_success_are_not_retried() {
-        for first in [Err(net(NetworkErrorKind::Offline)), Ok(1)] {
+        for first in [
+            Err(net(NetworkErrorKind::ProxyAuth)),
+            Err(sync("", SyncErrorKind::AuthFailed)),
+            Err(sync("", SyncErrorKind::ServerError)),
+            Err(sync("some other failure", SyncErrorKind::Other)),
+            Ok(1),
+        ] {
             let (mut calls, mut retried) = (0, false);
             let mut first = Some(first);
-            let _ = retry_once_on_timeout(
+            let _ = retry_once_on_network_error(
                 || {
                     calls += 1;
                     first.take().unwrap()

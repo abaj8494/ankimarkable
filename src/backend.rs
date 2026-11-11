@@ -377,15 +377,17 @@ impl Backend {
         self.sync_with_progress(username, password, &mut |_| {})
     }
 
-    /// `sync`, calling `on_media` every couple of seconds during the media stage
-    /// with rslib's running counts ("Checked: n" / "Added: ↑x ↓y"), so a long
-    /// first media download visibly advances instead of looking stuck. rslib
-    /// reports no total, so these are counts, not a percentage.
+    /// `sync`, calling `on_status` with the text the Syncing screen should show:
+    /// "Retrying…" before the one retry of a timed-out login/collection stage, and
+    /// every couple of seconds during the media stage "Syncing media…" plus rslib's
+    /// running counts ("Checked: n" / "Added: ↑x ↓y"), so a long first media
+    /// download visibly advances instead of looking stuck. rslib reports no total,
+    /// so these are counts, not a percentage.
     pub fn sync_with_progress(
         &mut self,
         username: &str,
         password: &str,
-        on_media: &mut dyn FnMut(&str),
+        on_status: &mut dyn FnMut(&str),
     ) -> Result<SyncReport> {
         use anki::services::CollectionService; // for latest_progress()
         // A sync can change cards or deck options without moving tree counts.
@@ -397,14 +399,19 @@ impl Backend {
         // HTTP(S)_PROXY env vars by default — a proxy inherited from the launching
         // shell/appload env would silently reroute AnkiWeb traffic and fail.
         let client = reqwest::Client::builder().http1_only().no_proxy().build()?;
-        let auth = rt
-            .block_on(sync_login(username, password, None, client.clone()))
-            .map_err(describe_sync_error)?;
-
-        // 1) Collection sync.
-        let out = rt
-            .block_on(self.col().normal_sync(auth.clone(), client.clone()))
-            .map_err(describe_sync_error)?;
+        // 1) Login + collection sync. A cold DNS lookup of sync.ankiweb.net on a
+        // dozing tablet can outlast the request timeout; the second try is fast.
+        let (auth, out) = retry_once_on_timeout(
+            || {
+                rt.block_on(async {
+                    let auth = sync_login(username, password, None, client.clone()).await?;
+                    let out = self.col().normal_sync(auth.clone(), client.clone()).await?;
+                    Ok((auth, out))
+                })
+            },
+            || on_status("Retrying…"),
+        )
+        .map_err(describe_sync_error)?;
         let mut report = SyncReport::default();
         if !out.server_message.is_empty() {
             report.server_message = Some(out.server_message.clone());
@@ -474,7 +481,7 @@ impl Backend {
                     _ = tick.tick() => {
                         if let Ok(p) = col.latest_progress() {
                             if let Some(anki_proto::collection::progress::Value::MediaSync(ms)) = p.value {
-                                on_media(&format!("{}\n{}", ms.checked, ms.added));
+                                on_status(&format!("Syncing media…\n{}\n{}", ms.checked, ms.added));
                             }
                         }
                     }
@@ -506,6 +513,22 @@ fn describe_sync_error(e: anki::error::AnkiError) -> anyhow::Error {
         E::NetworkError { source } => anyhow::anyhow!("network {:?}: {}", source.kind, source.info),
         E::SyncError { source } => anyhow::anyhow!("sync {:?}: {}", source.kind, source.info),
         _ => anyhow::anyhow!("{e:?}"),
+    }
+}
+
+/// Run `attempt`; if it fails with a network timeout, call `on_retry` and run it
+/// exactly once more. Any other error, or a second timeout, is returned as is.
+fn retry_once_on_timeout<T>(
+    mut attempt: impl FnMut() -> std::result::Result<T, anki::error::AnkiError>,
+    on_retry: impl FnOnce(),
+) -> std::result::Result<T, anki::error::AnkiError> {
+    use anki::error::{AnkiError as E, NetworkErrorKind};
+    match attempt() {
+        Err(E::NetworkError { source }) if source.kind == NetworkErrorKind::Timeout => {
+            on_retry();
+            attempt()
+        }
+        r => r,
     }
 }
 
@@ -654,4 +677,55 @@ fn queue_counts(col: &mut Collection, did: DeckId, tree: [u32; 3]) -> Result<[u3
     }
     let q = q?;
     Ok([q.new_count as u32, q.learning_count as u32, q.review_count as u32])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anki::error::{AnkiError, NetworkError, NetworkErrorKind};
+
+    fn net(kind: NetworkErrorKind) -> AnkiError {
+        AnkiError::NetworkError { source: NetworkError { info: String::new(), kind } }
+    }
+
+    #[test]
+    fn timeout_retries_once() {
+        let (mut calls, mut retried) = (0, false);
+        let r = retry_once_on_timeout(
+            || {
+                calls += 1;
+                if calls == 1 { Err(net(NetworkErrorKind::Timeout)) } else { Ok(7) }
+            },
+            || retried = true,
+        );
+        assert_eq!((r.unwrap(), calls, retried), (7, 2, true));
+
+        // A second timeout is returned, not retried again.
+        let mut calls = 0;
+        let r: std::result::Result<(), _> = retry_once_on_timeout(
+            || {
+                calls += 1;
+                Err(net(NetworkErrorKind::Timeout))
+            },
+            || {},
+        );
+        assert!(r.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn other_errors_and_success_are_not_retried() {
+        for first in [Err(net(NetworkErrorKind::Offline)), Ok(1)] {
+            let (mut calls, mut retried) = (0, false);
+            let mut first = Some(first);
+            let _ = retry_once_on_timeout(
+                || {
+                    calls += 1;
+                    first.take().unwrap()
+                },
+                || retried = true,
+            );
+            assert_eq!((calls, retried), (1, false));
+        }
+    }
 }

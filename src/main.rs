@@ -903,16 +903,15 @@ fn do_sync(backend: &mut Backend, qtfb: &mut Qtfb, renderer: &Renderer) -> SyncR
         };
     };
     // Media download can run for minutes on a first sync; show rslib's running
-    // counts so the Syncing screen visibly advances.
+    // counts (and a timeout retry) so the Syncing screen visibly advances.
     let mut last = String::new();
-    let mut on_media = |counts: &str| {
-        if counts != last {
-            let body = format!("Syncing media…\n{counts}");
-            ui::update_message(qtfb, renderer, "Syncing…", &body);
-            last = counts.to_string();
+    let mut on_status = |body: &str| {
+        if body != last {
+            ui::update_message(qtfb, renderer, "Syncing…", body);
+            last = body.to_string();
         }
     };
-    match backend.sync_with_progress(user.trim(), pass.trim(), &mut on_media) {
+    match backend.sync_with_progress(user.trim(), pass.trim(), &mut on_status) {
         Ok(r) => r,
         Err(e) => SyncReport {
             headline: format!("sync failed: {e}"),

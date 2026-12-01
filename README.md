@@ -59,13 +59,30 @@ on the pen whiteboard before revealing.*
 
 ## Install (device: reMarkable Paper Pro)
 
-1. Install [xovi](https://github.com/asivery/xovi) + [rm-appload](https://github.com/asivery/rm-appload) (free, one-time).
-2. Copy the app folder to `/home/root/xovi/exthome/appload/anki/`
-   (`ankimarkable`, `icon.png`, `external.manifest.json`).
-3. Copy `mathpng` to `/home/root/.ankimarkable/bin/mathpng` and the `microtex-res/`
+Needs developer mode, [xovi](https://github.com/asivery/xovi) +
+[rm-appload](https://github.com/asivery/rm-appload) (free, one-time), and a computer
+with a terminal. Turning on developer mode factory-resets the tablet, so sync your
+notes first.
+
+**Quick install.** Connect the tablet by USB, unlock it, unzip the release kit, then:
+
+- macOS / Linux: in Terminal, `cd` into the unzipped folder and run `bash install.sh`
+- Windows 10/11: double-click `install.bat`
+
+The installer checks the tablet, xovi and AppLoad first, refuses a kit for the wrong
+tablet (Paper Pro vs Move), asks for your AnkiWeb login (sent only to the tablet,
+saved there as `ankiweb.txt`, mode 600) and copies everything into place. Running it
+again updates the app and keeps your collection and login. `--dry-run` (Windows:
+`install.ps1 -DryRun`) only checks. The scripts live in [`kit/`](kit/).
+
+**Manual install** (if the installer can't run on your computer):
+
+1. Copy the app folder to `/home/root/xovi/exthome/appload/anki/`
+   (`ankimarkable`, `icon.png`, `external.manifest.json`; make `ankimarkable` executable).
+2. Copy `mathpng` to `/home/root/.ankimarkable/bin/mathpng` and the `microtex-res/`
    folder to `/home/root/.ankimarkable/microtex-res/` (math support).
-4. Put your AnkiWeb credentials in `/home/root/.ankimarkable/ankiweb.txt`
-   (line 1: email, line 2: password), launch from the AppLoad menu, tap **Sync**.
+3. Put your AnkiWeb credentials in `/home/root/.ankimarkable/ankiweb.txt`
+   (line 1: email, line 2: password; `chmod 600`), launch from the AppLoad menu, tap **Sync**.
 
 ## Build (cross-compile from a Mac/Linux host)
 

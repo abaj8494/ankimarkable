@@ -63,6 +63,12 @@ pub struct OrientTracker {
 
 impl OrientTracker {
     pub fn new() -> Self {
+        // Move: the lis2dw12 mount matrix and 180° flip above are measured on
+        // the Paper Pro only, so pin portrait and never read the accelerometer
+        // (pinned makes poll() a no-op and skips resolve_accel).
+        #[cfg(feature = "move")]
+        let (pinned, initial) = (true, false);
+        #[cfg(not(feature = "move"))]
         let (pinned, initial) = match std::env::var("ANKIMARKABLE_ORIENT").as_deref() {
             Ok("inverted") => (true, true),
             Ok("normal") => (true, false),
@@ -168,6 +174,7 @@ fn read_system() -> Option<bool> {
     }
 }
 
+#[cfg(not(feature = "move"))]
 fn load_state() -> bool {
     std::fs::read_to_string(STATE_FILE)
         .map(|s| s.trim() == "inverted")

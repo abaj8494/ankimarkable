@@ -236,11 +236,12 @@ impl MathRenderer {
     }
 }
 
-/// Extract a math span's TeX body (inline group 1 or display group 2) and apply
-/// the minimal alias pass.
+/// Extract a math span's TeX body (inline group 1 or display group 2), decode
+/// the field's HTML entities (`&amp;` in an aligned block, `&lt;`, `&nbsp;`…, as
+/// MathJax sees text nodes on desktop), and apply the minimal alias pass.
 fn span_tex(c: &regex::Captures) -> String {
     let raw = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()).unwrap_or("");
-    alias_macros(raw)
+    alias_macros(&anki::text::decode_entities(raw))
 }
 
 /// microtex (clatexmath) covers the AMS/unicode-math commands ReX lacked, so we
@@ -475,4 +476,28 @@ fn base64_encode(data: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(html: &str) -> Vec<String> {
+        let re = regex::Regex::new(r"(?s)\\\((.+?)\\\)|\\\[(.+?)\\\]").unwrap();
+        re.captures_iter(html).map(|c| span_tex(&c)).collect()
+    }
+
+    #[test]
+    fn field_entities_are_decoded_inside_math() {
+        // Display (aligned) and inline, as the editor stores them.
+        assert_eq!(
+            spans(r"<p>\[\begin{aligned}\int f_n&amp;=1 &amp;&amp;\text{every }n\end{aligned}\]</p>"),
+            [r"\begin{aligned}\int f_n&=1 &&\text{every }n\end{aligned}"]
+        );
+        assert_eq!(spans(r"\(a&lt;b&gt;c&nbsp;d&#38;e\)"), ["a<b>c d&e"]);
+        // \lt / \gt aliases still apply, and \gtrsim is untouched.
+        assert_eq!(spans(r"\(a\lt b\gtrsim c\)"), [r"a< b\gtrsim c"]);
+        // Plain TeX without entities is unchanged.
+        assert_eq!(spans(r"\[x^2\]"), ["x^2"]);
+    }
 }
